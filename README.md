@@ -1,0 +1,253 @@
+# Research Agent
+
+A local hierarchical **multi-agent** research assistant with **human-in-the-loop (HITL)**
+plan approval. It talks to tools over **HTTP** — real MCP servers (filesystem, Brave) over
+the streamable-HTTP transport, plus lightweight in-process providers (SQLite, GitHub). No
+stdio subprocesses in the request path, so it runs cleanly locally and deploys cheaply.
+
+---
+
+## Architecture
+
+```
+User Query
+    │
+    ▼
+FastAPI (main.py)  ──────────────┐
+    │                            │  GET /          → web UI
+    ▼                            │  POST /research → start, returns a plan to approve
+Supervisor (LangGraph parent graph)   POST /research/{id}/resume → approve/edit/reject
+  understand_query
+    │
+  plan_domains        ← each required domain plans its tool calls (NO execution yet)
+    │
+  await_approval  ◀──── interrupt() ─── human approves / edits / rejects the plan (HITL)
+    │
+  route_to_domains (parallel fan-out, only after approval)
+    │           │           │           │
+    ▼           ▼           ▼           ▼
+WebAgent    FileAgent   DataAgent   CodeAgent
+(Brave HTTP)(FS HTTP) (SQLite,     (GitHub REST,
+                       in-process)  in-process)
+    │           │           │           │
+    └───────────┴─────── aggregate ─────┘
+                              │
+                              ▼
+                       generate_response
+```
+
+Each domain agent follows the same 4-node subgraph pattern:
+**Plan → Validate → Execute → Normalize**
+
+Before execution, the supervisor runs only the **Plan → Validate** half of each domain,
+collects the proposed tool calls, and pauses at `await_approval` via LangGraph `interrupt()`
+(backed by a `MemorySaver` checkpointer). The human approves, edits the tool arguments, or
+rejects. Approved plans are injected back into the execution subgraphs as `preset_plan`, so
+no re-planning happens after approval.
+
+The Capability Registry loads tool definitions at startup and uses **Tool RAG** (embedding
+similarity) to filter the most relevant tools before the LLM sees them.
+
+---
+
+## Tools / domains
+
+| Domain | Backing | Transport | API Key | What it does |
+|--------|---------|-----------|---------|-------------|
+| `web`  | `@brave/brave-search-mcp-server` | **HTTP MCP** | Brave (free) | Real-time web search |
+| `file` | `@modelcontextprotocol/server-filesystem` | **HTTP MCP** | None | Read/write local notes |
+| `data` | stdlib `sqlite3` | **in-process** | None | Query local SQLite DB |
+| `code` | GitHub REST (`api.github.com`) | **in-process** | GitHub PAT (optional) | Search repos & code |
+
+> `data` and `code` are in-process because the old `mcp-server-sqlite` is abandoned
+> (stdio-only) and GitHub's HTTP MCP is cloud-OAuth-only. They expose the same tool names
+> as their MCP equivalents, so planner prompts are unchanged. `code` works without a token
+> (low rate limit); a PAT raises it to 5000/hr.
+
+---
+
+## Setup
+
+### 1. Prerequisites
+
+```bash
+python3 --version   # 3.12 recommended (3.14 has mcp/pydantic issues)
+node --version      # 18+ (for the npx HTTP MCP servers: file + web)
+```
+
+No Docker required.
+
+### 2. Install
+
+```bash
+cd research-agent
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+### 3. Get API keys
+
+- **OpenAI** (required): `OPENAI_API_KEY`
+- **Brave Search** (optional, for `web`): https://brave.com/search/api → `BRAVE_API_KEY`
+- **GitHub PAT** (optional, raises `code` rate limit): https://github.com/settings/tokens → `GITHUB_PERSONAL_ACCESS_TOKEN`
+
+### 4. Configure environment
+
+```bash
+cp .env.example .env
+# Fill in OPENAI_API_KEY (and optionally BRAVE_API_KEY / GITHUB_PERSONAL_ACCESS_TOKEN).
+# FILE_MCP_URL / WEB_MCP_URL default to the local HTTP servers started below.
+```
+
+### 5. Seed local data
+
+```bash
+python seed_data.py
+```
+
+Creates `./data/research.db` and `./data/notes/*.md`.
+
+### 6. Run everything
+
+The `data` and `code` domains are in-process and need nothing extra. The `file` and `web`
+domains are **real MCP servers over HTTP** — start them in separate terminals (or use
+`./run.sh`, which starts all three):
+
+```bash
+# Terminal 1 — filesystem MCP over HTTP (serves ./data/notes on 127.0.0.1:3001/mcp)
+npx --registry https://registry.npmjs.org/ -y \
+  @modelcontextprotocol/server-filesystem --transport streamable-http ./data/notes
+
+# Terminal 2 — Brave search MCP over HTTP (127.0.0.1:8080/mcp); needs BRAVE_API_KEY
+npx --registry https://registry.npmjs.org/ -y \
+  @brave/brave-search-mcp-server --transport http --host 127.0.0.1 --port 8080
+
+# Terminal 3 — the app
+uvicorn main:app --port 8000
+```
+
+Or just:
+
+```bash
+./run.sh
+```
+
+If a HTTP MCP server isn't running, that domain simply loads 0 tools — the app still starts
+and the other domains work.
+
+---
+
+## Usage
+
+### Web UI (recommended)
+
+Open **http://localhost:8000/** — type a query, review the proposed per-domain tool plan,
+then **Approve**, **Apply edits & run**, or **Reject**.
+
+### HITL flow via curl
+
+```bash
+# 1. Start a run — returns a thread_id + the plan awaiting approval
+curl -s -X POST http://localhost:8000/research \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Show me all topics in my research database"}'
+# → {"status":"awaiting_approval","thread_id":"abc123","domains":["data"],"plans":{...}}
+
+# 2a. Approve and get the answer
+curl -s -X POST http://localhost:8000/research/abc123/resume \
+  -H "Content-Type: application/json" \
+  -d '{"action": "approve"}'
+
+# 2b. Or reject (nothing executes)
+curl -s -X POST http://localhost:8000/research/abc123/resume \
+  -H "Content-Type: application/json" \
+  -d '{"action": "reject"}'
+
+# 2c. Or edit the tool arguments before running
+curl -s -X POST http://localhost:8000/research/abc123/resume \
+  -H "Content-Type: application/json" \
+  -d '{"action": "edit", "plans": {"data": {"selected_tools":["read_query"],"tool_arguments":{"read_query":{"query":"SELECT name FROM topics WHERE priority=\"high\""}},"execution_order":[["read_query"]]}}}'
+```
+
+### Swagger UI
+
+http://localhost:8000/docs
+
+### Inspect loaded tools
+
+```bash
+curl http://localhost:8000/domains | python3 -m json.tool
+```
+
+---
+
+## Example Response
+
+```json
+{
+  "query": "What notes do I have about RAG patterns?",
+  "response": "Your local notes cover the following RAG patterns:\n- Hierarchical chunking: small chunks embedded, parent returned to LLM\n- Contextual retrieval: prepend breadcrumb before embedding\n- Hybrid search: BM25 + dense vector + RRF (k=60)\n- Cross-encoder reranking\n- Always pre-filter inside the vector DB\n\nSource: ./data/notes/ai_research.md",
+  "domains_used": ["file"],
+  "source_counts": {"web": 0, "file": 1, "data": 0, "code": 0},
+  "errors": []
+}
+```
+
+---
+
+## Run Tests
+
+```bash
+pytest tests/test_agents.py -v
+```
+
+---
+
+## How it maps to the Procurement Agent
+
+| Procurement Agent | This Project |
+|------------------|-------------|
+| ProcSearchAgent (supervisor) | ResearchAgent supervisor |
+| SupplierAgent | WebAgent (Brave MCP) |
+| ContractAgent | FileAgent (Filesystem MCP) |
+| InvoiceAgent | DataAgent (SQLite MCP) |
+| CatalogAgent | CodeAgent (GitHub MCP) |
+| Supplier MCP Server (~40 tools) | Brave Search MCP (~2 tools) |
+| Contract MCP Server (~40 tools) | Filesystem MCP (~11 tools) |
+| PostgreSQL checkpointer | In-memory (add `PostgresSaver` to extend) |
+| JWT auth + tenant isolation | Not included (local dev) |
+| Redis capability registry | In-memory `LocalCapabilityRegistry` |
+
+Every core pattern is identical:
+- Supervisor routes to domain agents (parallel where possible)
+- Each domain agent: discover tools → plan → validate → execute → normalize
+- Tool RAG filters relevant tools before LLM planning
+- `Annotated[list, operator.add]` reducers handle parallel writes
+- Partial failure: one domain failing doesn't block the others
+
+---
+
+## Extending the Project
+
+### Add PostgreSQL checkpointing (conversation memory)
+
+```python
+# In main.py lifespan:
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+async with AsyncPostgresSaver.from_conn_string(DATABASE_URL) as saver:
+    await saver.setup()
+    app.state.supervisor = build_supervisor(checkpointer=saver)
+```
+
+### Add a new domain (e.g. Slack, Notion, Jira)
+
+1. Add a client factory in `mcpclient/client.py` (HTTP MCP or in-process) and register it
+   in `_FACTORIES`
+2. Add a new subgraph in `agent/subgraphs/` (reuse the plan/validate/execute/normalize shape
+   and expose a `PLAN_ONLY_SUBGRAPH`)
+3. Add a result model + `*AgentState` in `agent/state.py`
+4. Register the runner + plan-only subgraph in `agent/supervisor.py`
+5. Add the domain to `initialize_registry()` in `main.py`'s lifespan
+
+The supervisor automatically picks it up once `required_domains` can include the new domain name.

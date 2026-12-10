@@ -1,0 +1,43 @@
+# ── Secrets / local config ────────────────────────────────────────────────────
+.env
+.env.*
+!.env.example
+
+# ── Python ─────────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.Python
+
+# ── Virtualenv ──────────────────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+
+# ── Test / tooling caches ────────────────────────────────────────────────────────
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── Local data ───────────────────────────────────────────────────────────────
+# research.db is committed so the demo works on clone (regenerate: python seed_data.py)
+*.sqlite
+*.sqlite3
+
+# ── Node (MCP servers run via npx; no node_modules committed) ────────────────────
+node_modules/
+
+# ── Editor / OS ──────────────────────────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# ── Claude / agent scratch ───────────────────────────────────────────────────────
+.claude/
