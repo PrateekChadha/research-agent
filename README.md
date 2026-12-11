@@ -1,9 +1,10 @@
 # Research Agent
 
-A local hierarchical **multi-agent** research assistant with **human-in-the-loop (HITL)**
-plan approval. It talks to tools over **HTTP** — real MCP servers (filesystem, Brave) over
-the streamable-HTTP transport, plus lightweight in-process providers (SQLite, GitHub). No
-stdio subprocesses in the request path, so it runs cleanly locally and deploys cheaply.
+A local hierarchical **multi-agent** research assistant built on **LangGraph**, with
+**human-in-the-loop (HITL)** plan approval and a **ReAct** file agent. It talks to tools over
+**HTTP** — real MCP servers (filesystem, Brave) over the streamable-HTTP transport, plus
+lightweight in-process providers (SQLite, GitHub). No stdio subprocesses in the request path,
+so it runs cleanly locally and deploys cheaply.
 
 ---
 
@@ -17,36 +18,86 @@ FastAPI (main.py)  ──────────────┐
     │                            │  GET /          → web UI
     ▼                            │  POST /research → start, returns a plan to approve
 Supervisor (LangGraph parent graph)   POST /research/{id}/resume → approve/edit/reject
-  understand_query
+  understand_query     ← LLM routes the query to the needed domains
     │
-  plan_domains        ← each required domain plans its tool calls (NO execution yet)
+  plan_domains         ← web / data / code plan their tool calls (NO execution yet)
+    │                    (file is excluded — it runs autonomously, see below)
     │
   await_approval  ◀──── interrupt() ─── human approves / edits / rejects the plan (HITL)
     │
-  route_to_domains (parallel fan-out, only after approval)
-    │           │           │           │
-    ▼           ▼           ▼           ▼
-WebAgent    FileAgent   DataAgent   CodeAgent
-(Brave HTTP)(FS HTTP) (SQLite,     (GitHub REST,
-                       in-process)  in-process)
-    │           │           │           │
-    └───────────┴─────── aggregate ─────┘
+  route_to_domains  (conditional fan-out to all required domains, in parallel)
+    │              │              │              │
+    ▼              ▼              ▼              ▼
+WebAgent       FileAgent      DataAgent      CodeAgent
+plan→validate  ReAct loop     plan→validate  plan→validate
+→execute→norm  (create_agent) →execute→norm  →execute→norm
+(Brave HTTP)   (FS HTTP)      (SQLite,        (GitHub REST,
+                              in-process)     in-process)
+    │              │              │              │
+    └──────────────┴─── aggregate (add reducers) ┘
                               │
                               ▼
-                       generate_response
+                       generate_response  → final synthesized answer
 ```
 
-Each domain agent follows the same 4-node subgraph pattern:
-**Plan → Validate → Execute → Normalize**
+**Two agent shapes, one supervisor:**
 
-Before execution, the supervisor runs only the **Plan → Validate** half of each domain,
-collects the proposed tool calls, and pauses at `await_approval` via LangGraph `interrupt()`
-(backed by a `MemorySaver` checkpointer). The human approves, edits the tool arguments, or
-rejects. Approved plans are injected back into the execution subgraphs as `preset_plan`, so
-no re-planning happens after approval.
+- **Static plan-execute (web / data / code).** Each follows a 4-node subgraph:
+  **Plan → Validate → Execute → Normalize**. Before execution, the supervisor runs only the
+  **Plan → Validate** half, collects the proposed tool calls, and pauses at `await_approval`
+  via LangGraph `interrupt()`. The human approves, edits the tool arguments, or rejects.
+  Approved plans are injected back as `preset_plan`, so no re-planning happens after approval.
+
+- **ReAct loop (file).** The file agent is a LangGraph **ReAct** agent
+  (`langchain.agents.create_agent`) that chooses each tool call based on the *previous* tool's
+  result — so it can **list a directory, then read the files it discovered, then answer**. A
+  static plan can't do this (it can't feed one tool's output into the next tool's arguments).
+  Because its action sequence isn't knowable up front, the file agent runs **autonomously**
+  (no HITL gate) with a 5-iteration cap (`recursion_limit`).
 
 The Capability Registry loads tool definitions at startup and uses **Tool RAG** (embedding
 similarity) to filter the most relevant tools before the LLM sees them.
+
+### LangGraph capabilities used
+
+| Capability | Primitive | Where |
+|-----------|-----------|-------|
+| **Hierarchical graphs** | `StateGraph` parent + compiled subgraphs per domain | `supervisor.py`, `agent/subgraphs/*` |
+| **Human-in-the-loop** | `interrupt()` pause + `Command(resume=…)` to continue | `supervisor.py` `await_approval_node`, `main.py` `/resume` |
+| **Durable pause/resume** | `MemorySaver` checkpointer keyed by a per-run `thread_id` | `supervisor.py` `build_supervisor()` |
+| **Parallel fan-out** | `add_conditional_edges` returning a *list* of node names | `supervisor.py` `route_to_domains` |
+| **Safe concurrent writes** | `Annotated[list, operator.add]` + `add_messages` reducers | `agent/state.py` |
+| **ReAct agent** | `create_agent(model, tools, system_prompt)` with tool-call looping | `agent/subgraphs/file_agent.py` |
+| **Loop bounding** | `recursion_limit` (= 2·N+1 for N iterations) + `GraphRecursionError` | `file_agent.py` |
+| **Conditional short-circuit** | route straight to `generate_response` on *reject* / no domains | `supervisor.py` `route_to_domains` |
+
+---
+
+## Screenshots
+
+> Drop PNGs into `docs/screenshots/` to populate these.
+
+### 1. File agent — ReAct find-then-read
+
+The file domain lists the notes directory, reads the candidate files, and finds content
+*inside* a file that filename matching alone would miss (e.g. a `## RAG Patterns` section in
+`ai_research.md`).
+
+![File ReAct find-then-read](docs/screenshots/file-react.png)
+
+### 2. Human-in-the-loop plan approval
+
+Before any web / data / code tool runs, the proposed per-domain plan is shown with
+**Approve / Edit / Reject** — backed by LangGraph `interrupt()`.
+
+![HITL plan approval](docs/screenshots/hitl-approval.png)
+
+### 3. Multi-domain parallel fan-out
+
+A query spanning several domains fans out to parallel agents; the answer aggregates and cites
+multiple sources (reducers merge concurrent writes safely).
+
+![Multi-domain parallel](docs/screenshots/multi-domain.png)
 
 ---
 
@@ -220,7 +271,8 @@ pytest tests/test_agents.py -v
 
 Every core pattern is identical:
 - Supervisor routes to domain agents (parallel where possible)
-- Each domain agent: discover tools → plan → validate → execute → normalize
+- Static domains (web/data/code): discover tools → plan → validate → execute → normalize
+- The file domain is a **ReAct agent** that chains tool calls (find-then-read)
 - Tool RAG filters relevant tools before LLM planning
 - `Annotated[list, operator.add]` reducers handle parallel writes
 - Partial failure: one domain failing doesn't block the others
@@ -244,10 +296,13 @@ async with AsyncPostgresSaver.from_conn_string(DATABASE_URL) as saver:
 
 1. Add a client factory in `mcpclient/client.py` (HTTP MCP or in-process) and register it
    in `_FACTORIES`
-2. Add a new subgraph in `agent/subgraphs/` (reuse the plan/validate/execute/normalize shape
-   and expose a `PLAN_ONLY_SUBGRAPH`)
+2. Add a new subgraph in `agent/subgraphs/`:
+   - For a **plan-approve** domain: reuse the plan/validate/execute/normalize shape and
+     expose a `PLAN_ONLY_SUBGRAPH`, then register it in `_PLAN_ONLY` in `supervisor.py`.
+   - For an **autonomous ReAct** domain (like `file`): build a single `react_node` with
+     `create_agent` and leave it out of `_PLAN_ONLY` so it skips the HITL gate.
 3. Add a result model + `*AgentState` in `agent/state.py`
-4. Register the runner + plan-only subgraph in `agent/supervisor.py`
+4. Register the runner (and plan-only subgraph, if plan-approve) in `agent/supervisor.py`
 5. Add the domain to `initialize_registry()` in `main.py`'s lifespan
 
 The supervisor automatically picks it up once `required_domains` can include the new domain name.
