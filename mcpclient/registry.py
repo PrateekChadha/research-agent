@@ -14,6 +14,17 @@ logger = logging.getLogger(__name__)
 
 _EMBEDDER = SentenceTransformer("all-MiniLM-L6-v2")
 
+# Tools the planner should never select — they mislead it without helping the user.
+# list_allowed_directories only returns the sandbox root, not its contents, so the
+# LLM keeps picking it for "list my files" queries and then dead-ends.
+_SUPPRESSED_TOOLS: dict[str, set[str]] = {
+    "file": {"list_allowed_directories"},
+    # brave_answers returns only Brave's curated direct-answer card, which is empty
+    # for niche/technical terms — the planner keeps picking it for "give me details"
+    # queries and then dead-ends. Force it onto brave_web_search instead.
+    "web": {"brave_answers"},
+}
+
 
 class LocalCapabilityRegistry:
     def __init__(self) -> None:
@@ -27,6 +38,10 @@ class LocalCapabilityRegistry:
             async with asyncio.timeout(20):
                 async with get_client(domain) as client:
                     tools = await client.list_tools()
+
+            suppressed = _SUPPRESSED_TOOLS.get(domain, set())
+            if suppressed:
+                tools = [t for t in tools if t.name not in suppressed]
 
             for tool in tools:
                 tool.embedding = _EMBEDDER.encode(

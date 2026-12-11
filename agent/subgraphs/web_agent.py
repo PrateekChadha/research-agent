@@ -38,6 +38,9 @@ async def plan_node(state: WebAgentState) -> dict:
     llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(DomainSearchPlan, method="function_calling")
     plan: DomainSearchPlan = await llm.ainvoke([
         SystemMessage(content="""You are a web search planner.
+For general or open-web queries ("search the web about X", "find details about X"),
+use brave_web_search — it is the default for finding pages on any topic.
+Only use a specialized tool (news/image/video/local) when the query clearly asks for it.
 Select 1-2 tools maximum. Always use 'count' or 'num_results' set to 5 to limit results.
 Put all independent tool calls in the same parallel batch.
 Do not add extra fields beyond what the tool schema requires."""),

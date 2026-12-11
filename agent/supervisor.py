@@ -12,7 +12,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from agent.state import ResearchState
-from agent.subgraphs import web_agent, file_agent, data_agent, code_agent
+from agent.subgraphs import web_agent, data_agent, code_agent
 from agent.subgraphs.web_agent  import WEB_SUBGRAPH
 from agent.subgraphs.file_agent import FILE_SUBGRAPH
 from agent.subgraphs.data_agent import DATA_SUBGRAPH
@@ -23,9 +23,10 @@ logger = logging.getLogger(__name__)
 
 # ── Plan-only subgraphs (plan + validate, no tool calls) per domain ───────────
 
+# The file domain is intentionally absent: it runs as an autonomous ReAct agent
+# and does not participate in the plan/approve (HITL) stage.
 _PLAN_ONLY = {
     "web":  web_agent.PLAN_ONLY_SUBGRAPH,
-    "file": file_agent.PLAN_ONLY_SUBGRAPH,
     "data": data_agent.PLAN_ONLY_SUBGRAPH,
     "code": code_agent.PLAN_ONLY_SUBGRAPH,
 }
@@ -157,9 +158,8 @@ async def run_web_agent(state: ResearchState) -> dict:
 
 
 async def run_file_agent(state: ResearchState) -> dict:
-    result = await FILE_SUBGRAPH.ainvoke(
-        {"query": state["query"], "preset_plan": _preset(state, "file")}
-    )
+    # File runs as an autonomous ReAct agent — no preset plan / approval.
+    result = await FILE_SUBGRAPH.ainvoke({"query": state["query"]})
     return {"file_results": result.get("file_results", []), "errors": result.get("errors", [])}
 
 

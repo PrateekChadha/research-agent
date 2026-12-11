@@ -1,15 +1,17 @@
 from __future__ import annotations
 
-import asyncio
+import json
 import logging
 from typing import Any
 
-import jsonschema
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 
-from agent.state import DomainSearchPlan, ExecutionError, FileAgentState, FileResult, normalize_plan
+from agent.state import ExecutionError, FileAgentState, FileResult
 from mcpclient.client import get_client
 from mcpclient.registry import get_registry
 
@@ -17,134 +19,97 @@ logger = logging.getLogger(__name__)
 
 DOMAIN = "file"
 
+# recursion_limit = 2*N + 1 super-steps for N tool-calling iterations (N=5).
+_RECURSION_LIMIT = 11
 
-async def plan_node(state: FileAgentState) -> dict:
-    if state.get("preset_plan"):
-        return {"plan": state["preset_plan"]}
+SYSTEM_PROMPT = """You are a filesystem agent. To answer a question, first list or
+search the directory to find exact paths, then read the relevant file(s), then
+answer from their contents. Use list_directory with path="." to enumerate the
+available files. Read a file using its root-relative path (e.g. "python_tips.md").
 
+When the question is about a TOPIC or SUBJECT (e.g. "notes about RAG"), do not rely
+on filename matching alone — the topic is usually INSIDE a file, not in its name.
+In that case: list the directory, then read the candidate files and inspect their
+contents before answering.
+
+Writes are allowed only when the user explicitly asks to create or modify a file."""
+
+
+def _to_file_result(tool: str, args: dict, result: list[Any]) -> FileResult:
+    content = result[0] if result else ""
+    if isinstance(content, (dict, list)):
+        content = str(content)
+
+    if "write" in tool:
+        return FileResult(path=args.get("path", "unknown"), content=str(content), action="written")
+    if "list" in tool or "directory" in tool:
+        return FileResult(path=args.get("path", "."), content=str(content), action="listed")
+    return FileResult(path=args.get("path", "unknown"), content=str(content)[:2000], action="read")
+
+
+async def react_node(state: FileAgentState) -> dict:
     registry = get_registry()
-    tools = registry.filter_relevant(state["query"], domain=DOMAIN, top_k=4)
-
-    if not tools:
+    tool_defs = registry.get_tools(DOMAIN)
+    if not tool_defs:
         return {"errors": [ExecutionError(domain=DOMAIN, tool="none", error="no tools in registry")]}
 
-    tool_descriptions = "\n".join(
-        f"- **{t.name}**: {t.description}\n  Schema: {t.input_schema}"
-        for t in tools
-    )
-
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0).with_structured_output(DomainSearchPlan, method="function_calling")
-    plan: DomainSearchPlan = await llm.ainvoke([
-        SystemMessage(content="""You are a filesystem search planner.
-To read a file you need its exact path. Use list_directory or search_files first if unsure.
-If creating or writing a file, use write_file with a clear path under the allowed directory.
-Put independent calls in the same parallel batch."""),
-        HumanMessage(content=f"Query: {state['query']}\n\nAvailable tools:\n{tool_descriptions}"),
-    ])
-
-    return {"plan": normalize_plan(plan.model_dump())}
-
-
-async def validate_node(state: FileAgentState) -> dict:
-    plan = state.get("plan", {})
-    registry = get_registry()
-    tool_map = {t.name: t for t in registry.get_tools(DOMAIN)}
-    errors: list[ExecutionError] = []
-
-    for tool_name, args in plan.get("tool_arguments", {}).items():
-        if tool_name not in tool_map:
-            errors.append(ExecutionError(domain=DOMAIN, tool=tool_name, error=f"unknown tool: {tool_name}"))
-            continue
-        try:
-            jsonschema.validate(instance=args, schema=tool_map[tool_name].input_schema)
-        except jsonschema.ValidationError as exc:
-            errors.append(ExecutionError(domain=DOMAIN, tool=tool_name, error=exc.message))
-
-    return {"errors": errors} if errors else {}
-
-
-async def execute_node(state: FileAgentState) -> dict:
-    plan = state.get("plan", {})
-    if not plan or state.get("errors"):
-        return {}
-
-    all_raw: list[Any] = []
-    errors: list[ExecutionError] = []
-
-    tool_args = plan.get("tool_arguments", {})
-    default_order = [plan.get("selected_tools") or list(tool_args.keys())]
-
-    async with get_client(DOMAIN) as client:
-        for batch in plan.get("execution_order") or default_order:
-            tasks = [client.call_tool(tool, tool_args.get(tool, {})) for tool in batch]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for tool, result in zip(batch, results):
-                if isinstance(result, Exception):
-                    errors.append(ExecutionError(domain=DOMAIN, tool=tool, error=str(result)))
-                else:
-                    all_raw.append({"tool": tool, "result": result, "args": tool_args.get(tool, {})})
-
-    return {"raw_results": all_raw, "errors": errors}
-
-
-async def normalize_node(state: FileAgentState) -> dict:
+    collected: list[dict] = []
     results: list[FileResult] = []
+    errors: list[ExecutionError] = []
 
-    for item in state.get("raw_results", []):
-        tool = item.get("tool", "")
-        result = item.get("result", [])
-        args = item.get("args", {})
-        content = result[0] if result else ""
+    # ONE session kept open across the entire ReAct loop. Opening/closing per tool
+    # call would spin up a new _LoopWorker thread per step and reintroduce the
+    # anyio "cancel scope in a different task" crash. See CLAUDE.md.
+    async with get_client(DOMAIN) as client:
+        def _make_tool(td: Any) -> StructuredTool:
+            async def _run(**kwargs: Any) -> str:
+                result = await client.call_tool(td.name, kwargs)
+                collected.append({"tool": td.name, "args": kwargs, "result": result})
+                return json.dumps(result, default=str) if result else "(empty result)"
 
-        if isinstance(content, dict):
-            content = str(content)
+            return StructuredTool.from_function(
+                coroutine=_run,
+                name=td.name,
+                description=td.description,
+                args_schema=td.input_schema or {"type": "object", "properties": {}},
+            )
 
-        if "write" in tool:
-            results.append(FileResult(
-                path    = args.get("path", "unknown"),
-                content = content,
-                action  = "written",
+        tools = [_make_tool(td) for td in tool_defs]
+        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+        agent = create_agent(model=llm, tools=tools, system_prompt=SYSTEM_PROMPT)
+
+        answer = ""
+        try:
+            out = await agent.ainvoke(
+                {"messages": [HumanMessage(content=state["query"])]},
+                config={"recursion_limit": _RECURSION_LIMIT},
+            )
+            last = out["messages"][-1] if out.get("messages") else None
+            answer = getattr(last, "content", "") or ""
+        except GraphRecursionError:
+            errors.append(ExecutionError(
+                domain=DOMAIN, tool="react",
+                error="max iterations (5) reached without a final answer",
             ))
-        elif "list" in tool or "directory" in tool:
-            results.append(FileResult(
-                path    = args.get("path", "."),
-                content = str(content),
-                action  = "listed",
-            ))
-        else:
-            results.append(FileResult(
-                path    = args.get("path", "unknown"),
-                content = str(content)[:2000],  # cap size
-                action  = "read",
-            ))
+        except Exception as exc:  # noqa: BLE001 — surface as partial result
+            logger.warning("file ReAct agent failed: %s", exc)
+            errors.append(ExecutionError(domain=DOMAIN, tool="react", error=str(exc)))
 
-    return {"file_results": results}
+    for item in collected:
+        results.append(_to_file_result(item["tool"], item["args"], item["result"]))
+
+    if answer:
+        results.append(FileResult(path="answer", content=str(answer), action="read"))
+
+    return {"file_results": results, "errors": errors}
 
 
 def _build() -> Any:
     g = StateGraph(FileAgentState)
-    g.add_node("plan",      plan_node)
-    g.add_node("validate",  validate_node)
-    g.add_node("execute",   execute_node)
-    g.add_node("normalize", normalize_node)
-
-    g.set_entry_point("plan")
-    g.add_edge("plan",      "validate")
-    g.add_edge("validate",  "execute")
-    g.add_edge("execute",   "normalize")
-    g.add_edge("normalize", END)
-    return g.compile()
-
-
-def _build_plan_only() -> Any:
-    g = StateGraph(FileAgentState)
-    g.add_node("plan",     plan_node)
-    g.add_node("validate", validate_node)
-    g.set_entry_point("plan")
-    g.add_edge("plan",     "validate")
-    g.add_edge("validate", END)
+    g.add_node("react", react_node)
+    g.set_entry_point("react")
+    g.add_edge("react", END)
     return g.compile()
 
 
 FILE_SUBGRAPH = _build()
-PLAN_ONLY_SUBGRAPH = _build_plan_only()
