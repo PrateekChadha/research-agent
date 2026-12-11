@@ -43,6 +43,13 @@ class ExecutionError(BaseModel):
     error:  str
 
 
+class ToolCall(BaseModel):
+    """A single tool invocation actually executed by an agent (for the UI trace)."""
+    domain: str
+    tool:   str
+    args:   dict = Field(default_factory=dict)
+
+
 # ── Shared parent-graph state ─────────────────────────────────────────────────
 
 class ResearchState(TypedDict):
@@ -65,6 +72,9 @@ class ResearchState(TypedDict):
     data_results: Annotated[list[DataRow],         add]
     code_results: Annotated[list[CodeResult],      add]
     errors:       Annotated[list[ExecutionError],  add]
+
+    # ── tool-call trace (what each agent actually executed) ──────────────────
+    tool_trace:   Annotated[list[ToolCall],        add]
 
     # ── output ─────────────────────────────────────────────────────────────
     final_response: Optional[str]
@@ -93,6 +103,7 @@ class FileAgentState(TypedDict):
     raw_results:  list
     file_results: Annotated[list[FileResult],     add]
     errors:       Annotated[list[ExecutionError], add]
+    tool_trace:   Annotated[list[ToolCall],       add]
 
 
 class DataAgentState(TypedDict):

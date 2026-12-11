@@ -160,7 +160,11 @@ async def run_web_agent(state: ResearchState) -> dict:
 async def run_file_agent(state: ResearchState) -> dict:
     # File runs as an autonomous ReAct agent — no preset plan / approval.
     result = await FILE_SUBGRAPH.ainvoke({"query": state["query"]})
-    return {"file_results": result.get("file_results", []), "errors": result.get("errors", [])}
+    return {
+        "file_results": result.get("file_results", []),
+        "errors":       result.get("errors", []),
+        "tool_trace":   result.get("tool_trace", []),
+    }
 
 
 async def run_data_agent(state: ResearchState) -> dict:

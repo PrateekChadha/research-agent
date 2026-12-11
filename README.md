@@ -40,6 +40,89 @@ plan→validate  ReAct loop     plan→validate  plan→validate
                        generate_response  → final synthesized answer
 ```
 
+The diagram below is the **actual compiled LangGraph** (rendered from
+`SUPERVISOR.get_graph()`). Dotted edges are the conditional fan-out from `await_approval`.
+
+```mermaid
+graph TD;
+	__start__([__start__]):::first
+	understand_query(understand_query)
+	plan_domains(plan_domains)
+	await_approval(await_approval)
+	web_search(web_search)
+	file_search(file_search)
+	data_search(data_search)
+	code_search(code_search)
+	generate_response(generate_response)
+	__end__([__end__]):::last
+	__start__ --> understand_query;
+	understand_query --> plan_domains;
+	plan_domains --> await_approval;
+	await_approval -.-> web_search;
+	await_approval -.-> file_search;
+	await_approval -.-> data_search;
+	await_approval -.-> code_search;
+	await_approval -.-> generate_response;
+	web_search --> generate_response;
+	file_search --> generate_response;
+	data_search --> generate_response;
+	code_search --> generate_response;
+	generate_response --> __end__;
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+> Regenerate this with `PYTHONPATH="$PWD" ./.venv/bin/python generate_graph.py --mermaid`,
+> or export a PNG with `generate_graph.py` (see the script header for offline/online options).
+
+<details>
+<summary><b>Expanded view</b> — each domain subgraph drilled open (<code>get_graph(xray=True)</code>)</summary>
+
+The web / data / code domains each run a 4-node **plan → validate → execute → normalize**
+pipeline. The file domain is a single <code>react</code> node — its tool-calling loop happens
+*inside* the ReAct agent, not as graph nodes.
+
+```mermaid
+graph TD;
+	__start__([__start__]):::first
+	understand_query(understand_query)
+	plan_domains(plan_domains)
+	await_approval(await_approval)
+	generate_response(generate_response)
+	__end__([__end__]):::last
+	__start__ --> understand_query;
+	understand_query --> plan_domains;
+	plan_domains --> await_approval;
+	await_approval -.-> web_plan;
+	await_approval -.-> data_plan;
+	await_approval -.-> code_plan;
+	await_approval -.-> file_react;
+	await_approval -.-> generate_response;
+	web_normalize --> generate_response;
+	data_normalize --> generate_response;
+	code_normalize --> generate_response;
+	file_react --> generate_response;
+	generate_response --> __end__;
+	subgraph web_search
+	web_plan(plan) --> web_validate(validate) --> web_execute(execute) --> web_normalize(normalize)
+	end
+	subgraph data_search
+	data_plan(plan) --> data_validate(validate) --> data_execute(execute) --> data_normalize(normalize)
+	end
+	subgraph code_search
+	code_plan(plan) --> code_validate(validate) --> code_execute(execute) --> code_normalize(normalize)
+	end
+	subgraph file_search
+	file_react(react)
+	end
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+Regenerate with `generate_graph.py --xray --mermaid`.
+
+</details>
+
 **Two agent shapes, one supervisor:**
 
 - **Static plan-execute (web / data / code).** Each follows a 4-node subgraph:

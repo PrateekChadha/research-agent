@@ -11,7 +11,7 @@ from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, StateGraph
 
-from agent.state import ExecutionError, FileAgentState, FileResult
+from agent.state import ExecutionError, FileAgentState, FileResult, ToolCall
 from mcpclient.client import get_client
 from mcpclient.registry import get_registry
 
@@ -63,7 +63,9 @@ async def react_node(state: FileAgentState) -> dict:
     async with get_client(DOMAIN) as client:
         def _make_tool(td: Any) -> StructuredTool:
             async def _run(**kwargs: Any) -> str:
+                logger.info("file ReAct → %s(%s)", td.name, kwargs)
                 result = await client.call_tool(td.name, kwargs)
+                logger.info("file ReAct ← %s returned %d item(s)", td.name, len(result) if result else 0)
                 collected.append({"tool": td.name, "args": kwargs, "result": result})
                 return json.dumps(result, default=str) if result else "(empty result)"
 
@@ -101,7 +103,8 @@ async def react_node(state: FileAgentState) -> dict:
     if answer:
         results.append(FileResult(path="answer", content=str(answer), action="read"))
 
-    return {"file_results": results, "errors": errors}
+    trace = [ToolCall(domain=DOMAIN, tool=item["tool"], args=item["args"]) for item in collected]
+    return {"file_results": results, "errors": errors, "tool_trace": trace}
 
 
 def _build() -> Any:
