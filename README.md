@@ -166,21 +166,27 @@ The file domain lists the notes directory, reads the candidate files, and finds 
 *inside* a file that filename matching alone would miss (e.g. a `## RAG Patterns` section in
 `ai_research.md`).
 
-![File ReAct find-then-read](docs/screenshots/file-react.png)
+<img width="1022" height="632" alt="image" src="https://github.com/user-attachments/assets/7e90555f-5778-4c21-82d1-5c139fa14a41" />
+
 
 ### 2. Human-in-the-loop plan approval
 
 Before any web / data / code tool runs, the proposed per-domain plan is shown with
 **Approve / Edit / Reject** — backed by LangGraph `interrupt()`.
 
-![HITL plan approval](docs/screenshots/hitl-approval.png)
+<img width="1007" height="573" alt="image" src="https://github.com/user-attachments/assets/6328fe5c-c3fe-4a08-82f1-e9f5fd3e3937" />
+
+<img width="982" height="886" alt="image" src="https://github.com/user-attachments/assets/0c4b532a-f58d-4148-a196-7931cf1121ef" />
+
+
 
 ### 3. Multi-domain parallel fan-out
 
 A query spanning several domains fans out to parallel agents; the answer aggregates and cites
 multiple sources (reducers merge concurrent writes safely).
 
-![Multi-domain parallel](docs/screenshots/multi-domain.png)
+<img width="917" height="747" alt="image" src="https://github.com/user-attachments/assets/af3a1872-eaad-4eb5-beb3-b00735ac58a2" />
+
 
 ---
 
