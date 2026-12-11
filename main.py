@@ -95,6 +95,7 @@ class ResearchResponse(BaseModel):
     response:       str
     domains_used:   list[str]
     source_counts:  SourceCounts
+    tool_trace:     list[dict] = []
     errors:         list[dict]
 
 
@@ -118,6 +119,10 @@ def _final_response(query: str, result: dict) -> ResearchResponse:
         e.model_dump() if hasattr(e, "model_dump") else e
         for e in result.get("errors", [])
     ]
+    trace = [
+        t.model_dump() if hasattr(t, "model_dump") else t
+        for t in result.get("tool_trace", [])
+    ]
     return ResearchResponse(
         query        = query,
         response     = result.get("final_response", "No response generated."),
@@ -128,6 +133,7 @@ def _final_response(query: str, result: dict) -> ResearchResponse:
             data = len(result.get("data_results", [])),
             code = len(result.get("code_results", [])),
         ),
+        tool_trace = trace,
         errors = errors,
     )
 
@@ -161,6 +167,7 @@ async def research(req: ResearchRequest) -> Any:
             "data_results":     [],
             "code_results":     [],
             "errors":           [],
+            "tool_trace":       [],
             "final_response":   None,
             "messages":         [],
         },
