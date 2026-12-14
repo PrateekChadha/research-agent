@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 
@@ -122,7 +123,6 @@ class _LoopWorker:
 class HttpMCPClient:
     """
     Async context-manager wrapper around an MCP server reachable over HTTP.
-
     The HTTP transport + ClientSession are opened, used, and closed by one task
     on a dedicated worker thread (see _LoopWorker), so the anyio task group is
     entered and exited in the same task — avoiding the 'cancel scope in a
@@ -137,7 +137,7 @@ class HttpMCPClient:
         self._worker = _LoopWorker()
 
         def opener():
-            return _McpSession(self._url)
+            return _mcp_session(self._url)
 
         # start_session blocks only until the session is open (or errors).
         await asyncio.get_running_loop().run_in_executor(
@@ -188,28 +188,15 @@ class HttpMCPClient:
         return output
 
 
-class _McpSession:
-    """Async context manager that opens an MCP ClientSession over HTTP and yields
-    the initialized session. Used entirely within one task on the worker loop."""
-
-    def __init__(self, url: str):
-        self._url = url
-        self._transport_cm = None
-        self._session: ClientSession | None = None
-
-    async def __aenter__(self) -> ClientSession:
-        self._transport_cm = streamable_http_client(self._url)
-        read, write = await self._transport_cm.__aenter__()
-        self._session = ClientSession(read, write)
-        await self._session.__aenter__()
-        await self._session.initialize()
-        return self._session
-
-    async def __aexit__(self, *args: Any) -> None:
-        if self._session:
-            await self._session.__aexit__(*args)
-        if self._transport_cm:
-            await self._transport_cm.__aexit__(*args)
+@asynccontextmanager
+async def _mcp_session(url: str):
+    """Open an MCP ClientSession over HTTP and yield the initialized session.
+    Entered and exited entirely within one task on the worker loop, so anyio's
+    cancel scope is opened and closed by the same task."""
+    async with streamable_http_client(url) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            yield session
 
 
 # ── In-process provider: SQLite (data domain) ─────────────────────────────────
