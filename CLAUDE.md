@@ -181,6 +181,56 @@ See `.env.example`.
 
 Tests mock MCP, so the transport swap shouldn't break them.
 
+## Planned work (not yet implemented)
+
+### Multi-turn conversational `/research` (reuse `thread_id` as a conversation id)
+
+**Goal:** let a client reuse a `thread_id` across turns so a follow-up ("get data from
+that table") is answered using the previous turn's history. User-driven follow-ups — NOT
+an autonomous inner loop. Each turn stays a clean `plan → approve → execute → answer`
+cycle; the conversation ends when the user stops asking. Explicitly NOT doing: a ReAct /
+self-looping `data` agent, and NOT overloading the `interrupt`/`Command(resume=...)`
+channel — new turns are fresh `ainvoke`s on the same `thread_id` (design "A"), resume
+stays approval-only.
+
+**What already exists (scaffolding, currently dead):**
+- `thread_id`-keyed checkpointing — `_config` (`main.py`), `MemorySaver` (`supervisor.py`).
+- `messages` channel on `ResearchState` — `Annotated[list, add_messages]` (`state.py`),
+  seeded at `main.py`. **But no node reads or writes it yet** — `understand_query` and
+  `generate_response` only touch `state["query"]`, so history never accumulates.
+
+**What's missing / the work:**
+1. **API (`main.py`):** add optional `thread_id` to `ResearchRequest`; reuse it instead of
+   always minting a uuid. Guard a reused thread with `SUPERVISOR.aget_state` — if it's
+   parked at the approval interrupt, return 409 ("resolve the pending approval first")
+   rather than silently discarding the plan. On the reuse path do NOT re-seed
+   `messages: []` (that wipes history — `add_messages` must accumulate).
+2. **Write `messages` at turn boundaries (`supervisor.py`):** `understand_query_node`
+   appends a `HumanMessage(query)`; `generate_response_node` appends an
+   `AIMessage(response)`. Each completed turn then leaves a (human, ai) pair in the
+   checkpoint.
+3. **Thread history into routing + `data` planning:** user *text* history is not enough —
+   the planner needs prior *results* too (e.g. the table name that came back). Pass a
+   compact history slice into `understand_query`'s router prompt and into
+   `plan_domains_node`'s `PLAN_ONLY` subgraph invocation (currently just
+   `{"query": ...}`). Add a `history` field to `DataAgentState` and update
+   `data_agent.plan_node`'s prompt to resolve references like "that/above table" against
+   it. Scope to the `data` domain only for this pass.
+4. **Response (`main.py`):** add `thread_id` to `ResearchResponse` so the client has it on
+   the *final* response (today only `ApprovalResponse` carries it) to send the next turn.
+5. **(Durability, optional) `MemorySaver` → `SqliteSaver`:** `MemorySaver` keeps history
+   only while the server runs on one worker. Swap to `SqliteSaver` for durability across
+   restarts / multiple workers. Same change needed for the multi-worker and AWS items
+   below — keep it a separate step so the conversation change and the infra change don't
+   mix.
+
+**Risks to verify:** `add_messages` must accumulate not reset (don't pass `messages: []`
+on reuse); parked-thread 409 handling or the run desyncs; trim history to a recent slice
+in the planner prompt to avoid token bloat (prompt-size trim, NOT a conversation cap).
+
+**Suggested order:** steps 1+2+4 (working multi-turn loop where history accumulates) →
+step 3 (makes "that table" actually resolve) → step 5 (durability, if wanted).
+
 ## AWS (future, out of scope now)
 
 Containerize uvicorn + the two Node MCP servers (or run the MCP servers as separate tasks),
